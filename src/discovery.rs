@@ -2,7 +2,7 @@ use crate::protocol::SERVICE_TYPE;
 use anyhow::{Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -130,12 +130,32 @@ pub async fn discover_workers(timeout: Duration) -> Result<Vec<DiscoveredWorker>
             }
         }
         let _ = mdns.shutdown();
-        let mut list: Vec<DiscoveredWorker> = found_by_id.into_values().collect();
+        let mut list: Vec<DiscoveredWorker> = found_by_id
+            .into_values()
+            .map(|mut w| {
+                // On macOS, multi-interface Bonjour replies can deliver link-local IPv6 (fe80::)
+                // without the IPv4 A record. Resolve the .local hostname via the OS resolver
+                // so HTTP connects cleanly over IPv4 without needing an IPv6 scope ID.
+                if ip_rank(w.ip) < 3 {
+                    if let Some(resolved_ip) = resolve_preferred_ip(&w.hostname, w.port) {
+                        if ip_rank(resolved_ip) > ip_rank(w.ip) {
+                            w.ip = resolved_ip;
+                        }
+                    }
+                }
+                w
+            })
+            .collect();
         list.sort_by(|a, b| a.fullname.cmp(&b.fullname));
         list
     })
     .await
     .context("mDNS discovery task panicked")
+}
+
+fn resolve_preferred_ip(hostname: &str, port: u16) -> Option<IpAddr> {
+    let addrs = (hostname, port).to_socket_addrs().ok()?;
+    addrs.map(|sa| sa.ip()).max_by_key(|ip| ip_rank(*ip))
 }
 
 fn ip_rank(ip: IpAddr) -> u8 {
