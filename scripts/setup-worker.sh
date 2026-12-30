@@ -128,9 +128,9 @@ if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
   fi
 fi
 
-# 5. Optional HyperFrames browser setup
+# 5. Optional HyperFrames CLI & browser setup
 if [[ "$WITH_HYPERFRAMES" -eq 1 ]]; then
-  echo "==> Ensuring HyperFrames headless Chrome is available..."
+  echo "==> Ensuring HyperFrames CLI & headless Chrome are available..."
   if [[ -d "$HOME/.cache" && "$OS" == "Darwin" ]]; then
     CACHE_PERMS="$(stat -f '%Lp' "$HOME/.cache" 2>/dev/null || echo '')"
     if [[ -n "$CACHE_PERMS" && "$CACHE_PERMS" != *0 && "$CACHE_PERMS" != *4 && "$CACHE_PERMS" != *5 && "$CACHE_PERMS" != *1 ]]; then
@@ -138,10 +138,22 @@ if [[ "$WITH_HYPERFRAMES" -eq 1 ]]; then
       echo "      Run 'chmod go-w ~/.cache' if HyperFrames refuses to launch Chrome."
     fi
   fi
+  if ! command -v hyperframes >/dev/null 2>&1; then
+    if command -v bun >/dev/null 2>&1; then
+      echo "==> Installing hyperframes CLI globally via bun..."
+      bun add -g hyperframes || echo "Warning: 'bun add -g hyperframes' failed."
+    elif command -v npm >/dev/null 2>&1; then
+      echo "==> Installing hyperframes CLI globally via npm..."
+      npm install -g hyperframes || echo "Warning: 'npm install -g hyperframes' failed."
+    fi
+  fi
   if command -v hyperframes >/dev/null 2>&1; then
     hyperframes browser ensure || echo "Warning: 'hyperframes browser ensure' failed — check output above."
   else
     npx -y hyperframes browser ensure || echo "Warning: 'npx hyperframes browser ensure' failed — check output above."
+    if [[ -z "$HYPERFRAMES_CMD" ]]; then
+      HYPERFRAMES_CMD="npx -y hyperframes"
+    fi
   fi
 fi
 
@@ -189,7 +201,7 @@ RUN_SCRIPT="$CONFIG_DIR/run-worker.sh"
 cat > "$RUN_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="$INSTALL_DIR:/opt/homebrew/bin:/usr/local/bin:\$PATH"
+export PATH="$INSTALL_DIR:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
 export MACGRID_TOKEN="\$(cat "$TOKEN_FILE")"
 EOF
 
