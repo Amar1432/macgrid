@@ -1,87 +1,76 @@
+<div align="center">
+
 # macgrid
 
-Distributed **HyperFrames** and **FFmpeg** video rendering across MacBooks over Wi-Fi/LAN, written in Rust.
+**Turn a spare MacBook into a Wi-Fi render node for HyperFrames and FFmpeg.**
 
-```text
-Primary Mac (Coordinator)                  Helper MacBook (Worker)
-─────────────────────────                  ───────────────────────
-1. Auto-discover via mDNS/Bonjour    <-->  macgrid worker (LaunchAgent)
-2. Auth with shared Bearer token           Advertises _macgrid._tcp.local.
-3. Content-addressed cache check     <-->  Caches source media / project by SHA-256
-4. Dynamic work-stealing chunks:
-     ├── chunk 1, 3, 5... (local)
-     └── chunk 2, 4, 6... (Wi-Fi)    --->  FFmpeg (VideoToolbox/x264) or HyperFrames CLI
-                                     <---  Encoded segment (.mp4/.mov/.webm)
-5. Fallback locally if worker drops
-6. Lossless video concat + clean audio mux
+Zero-config mDNS discovery · Content-addressed caching · Dynamic work-stealing · Built in Rust
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: macOS](https://img.shields.io/badge/Platform-macOS%20(Apple%20Silicon)-black.svg)](#requirements)
+[![Language: Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg)](#requirements)
+
+</div>
+
+---
+
+## Overview
+
+`macgrid` is a lightweight distributed rendering engine for macOS written in Rust. When you run a heavy **FFmpeg** encode or **HyperFrames** composition export on your primary Mac, `macgrid` automatically discovers helper MacBooks on the same Wi-Fi network, syncs assets once (cached by SHA-256), splits the timeline into frame-aligned chunks, renders them in parallel across every machine, and merges the result back into a single seamless video.
+
+### Highlights
+
+- **One-line worker setup** — Clone and run a single script to install dependencies, build `macgrid`, configure auth, and launch a background `launchd` service that stays discoverable on login.
+- **Zero-config discovery** — Uses mDNS/Bonjour (`_macgrid._tcp.local.`) with automatic IPv4 LAN preference and per-node deduplication.
+- **Apple Silicon first** — Uses hardware Media Engines (`h264_videotoolbox` / `hevc_videotoolbox`) as well as software `libx264` / `libx265`, and automatically pauses jobs when a helper MacBook drops below a configurable battery threshold.
+- **HyperFrames native** — Splits compositions with `--start`/`--end`, verifies CLI version parity, caches compressed project bundles by content hash, and eliminates AAC priming pops on merge.
+- **Content-addressed caching** — Re-rendering an unchanged video or project transfers **0 bytes** to workers that already have it cached.
+- **Wi-Fi resilient** — If a helper MacBook sleeps, disconnects, or drops off Wi-Fi, unfinished chunks are re-queued and completed locally so your export still finishes.
+
+---
+
+## Quick Start
+
+### 1. Helper MacBook (Render Node)
+
+Run this one-line command on your **second MacBook** (same Wi-Fi):
+
+**FFmpeg + HyperFrames ready (recommended):**
+
+```bash
+git clone https://github.com/Amar1432/macgrid.git && cd macgrid && ./scripts/setup-worker.sh --with-hyperframes
 ```
 
-## One-line setup (helper MacBook)
-
-Clone the repo and run the single setup script on your **second MacBook** (same Wi-Fi):
+**FFmpeg only (skips Node.js and headless Chrome setup):**
 
 ```bash
 git clone https://github.com/Amar1432/macgrid.git && cd macgrid && ./scripts/setup-worker.sh
 ```
 
-What `./scripts/setup-worker.sh` does automatically:
-1. Installs **FFmpeg** via Homebrew (if missing)
-2. Installs **Rust** via `rustup` (if missing)
-3. Builds `macgrid` in release mode and installs it to `~/.local/bin/macgrid`
-4. Generates a private shared auth token in `~/.config/macgrid/token` (`chmod 600`)
-5. Registers and starts a macOS **LaunchAgent** so the worker runs in the background, restarts on login, pauses below **25% battery**, and is **immediately discoverable** on your primary Mac via mDNS/Bonjour
-6. Prints your exact `export MACGRID_TOKEN=...` + `macgrid discover` command for the primary Mac
+The script installs missing dependencies (`ffmpeg`, Rust, and optionally Node.js + HyperFrames' headless Chrome), builds the release binary into `~/.local/bin/macgrid`, generates a private token in `~/.config/macgrid/token`, starts a background macOS `LaunchAgent` (pausing below 25% battery), and prints the exact token and discovery command for your primary Mac.
 
-Optional flags for `setup-worker.sh`:
+> When macOS prompts to allow incoming network connections for `macgrid`, click **Allow**.
+
+### 2. Primary MacBook (Coordinator)
+
+Install the CLI (without starting a background worker daemon):
 
 ```bash
-# Also ensure Node.js + HyperFrames headless Chrome are ready
-./scripts/setup-worker.sh --with-hyperframes
-
-# Set your own shared token and custom battery threshold
-./scripts/setup-worker.sh --token my-shared-secret --pause-on-battery 30
-
-# Install CLI only on your primary Mac (no background worker daemon)
 git clone https://github.com/Amar1432/macgrid.git && cd macgrid && ./scripts/setup-worker.sh --primary-only
-
-# Build & install without LaunchAgent (run worker in foreground manually)
-./scripts/setup-worker.sh --no-service
 ```
 
-> **macOS Firewall prompt:** If macOS asks whether `macgrid` can accept incoming network connections, click **Allow**.
-
-> **Private repo tip:** To also support a single curl command when public:
-> `curl -fsSL https://raw.githubusercontent.com/Amar1432/macgrid/main/scripts/setup-worker.sh` (or stick to the `git clone && ./scripts/setup-worker.sh` one-liner above, which always works for both public and private repos).
-
----
-
-## Usage on your primary Mac
-
-### 1. Set the token & discover workers
+Set the token printed by the helper MacBook and verify discovery:
 
 ```bash
-export MACGRID_TOKEN="<token-printed-on-helper-mac>"
+export MACGRID_TOKEN="<token-from-helper-mac>"
 macgrid discover
 ```
 
-Example output:
+### 3. Run Your First Distributed Render
 
-```text
-Scanning Wi-Fi/LAN for _macgrid._tcp.local. (3s)...
-- Helper-MacBook-Pro.local  [http://192.168.1.42:7420]  cpu=Apple M2 Pro  cores=12
-    ram=16.0GB  battery=100%  ac=true  vt=true  hf=true (0.10.82)  busy=0/1
-```
-
-Check your own machine anytime:
+**FFmpeg (Apple Silicon VideoToolbox):**
 
 ```bash
-macgrid status
-```
-
-### 2. Distribute FFmpeg video encoding
-
-```bash
-# Auto-discovers Wi-Fi workers, uses Apple Silicon VideoToolbox
 macgrid render-ffmpeg \
   --input input.mp4 \
   --output output.mp4 \
@@ -90,31 +79,7 @@ macgrid render-ffmpeg \
   --chunk-secs 10
 ```
 
-Software encoding (`libx264` / `libx265`) with scaling:
-
-```bash
-macgrid render-ffmpeg \
-  --input input.mp4 \
-  --output output.mp4 \
-  --encoder libx264 \
-  --crf 18 \
-  --preset fast \
-  --scale 1920:1080 \
-  --chunk-secs 8
-```
-
-If your Wi-Fi router isolates multicast (mDNS), pass the worker IP directly:
-
-```bash
-macgrid render-ffmpeg \
-  --input input.mp4 \
-  --output output.mp4 \
-  --workers http://192.168.1.42:7420
-```
-
-### 3. Distribute HyperFrames rendering
-
-> **Desktop app vs CLI:** `macgrid` uses the **HyperFrames CLI** (`hyperframes render --start X --end Y`). You can still edit and preview your project in the **HyperFrames Desktop app** — just point `macgrid render-hyperframes` at the project folder to export faster across both MacBooks.
+**HyperFrames composition:**
 
 ```bash
 macgrid render-hyperframes ./my-video \
@@ -124,47 +89,37 @@ macgrid render-hyperframes ./my-video \
   --gpu
 ```
 
-Common flags:
-- `-c compositions/intro.html` — render a specific sub-composition
-- `--resolution 4k` — supersample via Chrome DPR
-- `--audio-file master.wav` — mux a clean master audio track
-- `--audio-mode filter|copy|none` — default `filter` (lossless video copy + pop-free audio concat)
-- `--variables '{"title":"Demo"}'` — override composition variables
-- `--hf-workers 4` — Chromium worker count inside each chunk
-- `--no-local` — offload 100% of rendering to remote worker MacBook(s)
-- `--hyperframes-cmd "node /path/to/plugin-cli.mjs"` — custom CLI override (auto-detected if on `PATH` or installed in `~/.gemini/antigravity-cli/skills/` / `~/.agents/skills/`)
+> **Using HyperFrames Desktop?** Edit and preview in the Desktop app as usual — it saves normal project folders (`index.html`, `hyperframes.json`, assets). Pass that folder to `macgrid render-hyperframes` to export across both MacBooks.
 
 ---
 
-## Managing the worker service
+## Documentation
 
-```bash
-# Check worker logs
-tail -f ~/Library/Logs/macgrid-worker.log
-tail -f ~/Library/Logs/macgrid-worker.err.log
-
-# Stop & remove the background LaunchAgent
-./scripts/uninstall-worker.sh
-
-# Stop, remove LaunchAgent, binary, and token
-./scripts/uninstall-worker.sh --purge
-```
+| Guide | What it covers |
+| :--- | :--- |
+| [Getting Started](docs/getting-started.md) | Requirements, helper & primary setup, `--with-hyperframes`, LaunchAgent management, uninstall |
+| [CLI Reference](docs/cli-reference.md) | Every subcommand, flag, default value, and environment variable |
+| [HyperFrames Guide](docs/hyperframes.md) | Desktop app vs CLI workflow, chunking, audio merge modes, version parity, `~/.cache` fix |
+| [FFmpeg Guide](docs/ffmpeg.md) | Hardware VideoToolbox vs `libx264`/`libx265`, scaling, audio extraction, chunk sizing |
+| [Architecture & Security](docs/architecture.md) | System flow, HTTP/mDNS protocol, caching, work-stealing, retries, security model |
+| [Troubleshooting](docs/troubleshooting.md) | Discovery issues, firewall, Wi-Fi vs Thunderbolt, HyperFrames cache errors, logs |
 
 ---
 
-## Performance & Wi-Fi tips
+## Requirements
 
-- **Chunk size (`--chunk-secs`)**: `6s–12s` works best over Wi-Fi. Dynamic work-stealing naturally gives more chunks to the faster Mac (e.g., M4 vs M1 Air).
-- **Content-addressed cache**: Source videos and HyperFrames project bundles are hashed by SHA-256. Repeated renders reuse cached copies on the worker with **0 bytes re-uploaded**.
-- **Zero audio seam clicks**: FFmpeg mode extracts original audio once locally and sends video-only chunks; HyperFrames mode keeps video lossless (`-c:v copy`) and concatenates audio cleanly via FFmpeg's `concat` filter.
-- **HyperFrames parity**: Keep the same **HyperFrames version, Chromium, and fonts** on both Macs so chunk boundaries match seamlessly (`macgrid` warns if CLI versions differ).
-- **Thunderbolt bridge**: Connecting both Macs with a Thunderbolt cable automatically upgrades throughput from Wi-Fi to 20–80 Gbps with no code changes.
+- **OS:** macOS (Apple Silicon recommended; Intel Macs work too)
+- **Tools:** `ffmpeg` & `ffprobe` (Homebrew `ffmpeg` includes VideoToolbox on macOS)
+- **Toolchain:** Rust stable (auto-installed by `scripts/setup-worker.sh` if missing)
+- **For HyperFrames renders:** Node.js 22+, HyperFrames CLI, and headless Chrome (`hyperframes browser ensure`)
 
-## Troubleshooting
+## What It Works With (and Doesn't)
 
-- **HyperFrames says `~/.cache` permissions are unsafe**: If `ls -ld ~/.cache` shows group/other write permissions (e.g. `drwxrwxrwx`), run `chmod go-w ~/.cache` or pass a private `HYPERFRAMES_CACHE_DIR`.
-- **Worker not found by `macgrid discover`**: Make sure both Macs are on the same Wi-Fi (not a guest network with client isolation), check `~/Library/Logs/macgrid-worker.err.log`, or pass `--workers http://<ip>:7420` directly.
-- **Security**: Always use trusted private Wi-Fi/LAN. Every protected endpoint validates the Bearer token in constant time and executes only strict, allowlisted `ffmpeg`/`hyperframes` arguments (no shell execution). v1 uses plain HTTP over LAN — add TLS/mTLS pairing before running on untrusted networks.
+`macgrid` accelerates workloads that split cleanly into independent frame/time chunks (**HyperFrames**, **FFmpeg**). It does not pool raw RAM/CPU at the OS level across Wi-Fi for arbitrary GUI editors (like Final Cut Pro or Premiere Pro).
+
+## Project Status
+
+`v0.1.0` — Functional CLI and macOS worker daemon with mDNS discovery, content-addressed caching, distributed FFmpeg & HyperFrames chunk rendering, and seamless merge. Planned improvements include TLS/mTLS pairing, interactive live progress bars, and an optional SwiftUI menu-bar wrapper.
 
 ## License
 
