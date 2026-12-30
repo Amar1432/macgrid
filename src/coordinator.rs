@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio_util::io::ReaderStream;
 
 #[derive(Clone)]
@@ -262,42 +262,21 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
     let chunks_dir = work_dir.join("chunks");
     fs::create_dir_all(&chunks_dir).await?;
 
-    // Hash source once & upload once per reachable remote worker
-    let asset_hash = if !remote_workers.is_empty() {
-        print!("Hashing source video... ");
-        let h = hash_file_sha256(&opts.input)?;
-        println!("{}", &h[..12]);
-        for w in &remote_workers {
-            if let Err(e) = ensure_media_uploaded(
-                &client,
-                &w.base_url,
-                opts.token.as_deref(),
-                &h,
-                &source_ext,
-                &opts.input,
-                &w.info.hostname,
-            )
-            .await
-            {
-                println!("  [disable] Failed syncing media to {}: {e}", w.info.hostname);
-                w.healthy.store(false, Ordering::SeqCst);
-            }
-        }
-        h
-    } else {
-        "0".repeat(64)
-    };
-
-    // Extract original audio track once locally so chunks transfer video-only & seams are click-free
-    let extracted_audio = if probe.has_audio {
+    // Extract original audio track concurrently while chunk encoding begins immediately
+    let audio_task = if probe.has_audio {
+        let inp = opts.input.clone();
         let audio_path = work_dir.join("source_audio.mka");
-        match extract_audio_track(&opts.input, &audio_path).await {
-            Ok(()) => Some(audio_path),
-            Err(e) => {
-                println!("Warning: could not copy original audio ({e}); output will be video-only");
-                None
+        Some(tokio::spawn(async move {
+            match extract_audio_track(&inp, &audio_path).await {
+                Ok(()) => Some(audio_path),
+                Err(e) => {
+                    println!(
+                        "Warning: could not copy original audio ({e}); output will be video-only"
+                    );
+                    None
+                }
             }
-        }
+        }))
     } else {
         None
     };
@@ -310,6 +289,8 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
             .collect::<VecDeque<_>>(),
     ));
     let completions = Arc::new(Mutex::new(Vec::<ChunkCompletion>::new()));
+    let remaining_chunks = Arc::new(AtomicUsize::new(chunks.len()));
+    let (done_tx, done_rx) = watch::channel(false);
     let chunk_paths: Vec<PathBuf> = chunks
         .iter()
         .map(|c| chunks_dir.join(format!("chunk_{:04}.{out_ext}", c.index)))
@@ -322,10 +303,10 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
         opts.local_workers.max(1)
     };
 
-    let req_template = FfmpegJobRequest {
+    let base_req_template = FfmpegJobRequest {
         job_id: job_id.clone(),
-        asset_hash,
-        source_ext,
+        asset_hash: "0".repeat(64),
+        source_ext: source_ext.clone(),
         chunk: chunks[0].clone(),
         encoder: opts.encoder,
         crf: opts.crf,
@@ -337,12 +318,15 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
         output_ext: out_ext.clone(),
     };
 
+    // Start local slots immediately — zero wait for hashing or Wi-Fi uploads!
     for slot in 0..local_slots {
         let q = queue.clone();
         let comp = completions.clone();
+        let rem = remaining_chunks.clone();
+        let done_tx = done_tx.clone();
         let input = opts.input.clone();
         let paths = chunk_paths.clone();
-        let tmpl = req_template.clone();
+        let tmpl = base_req_template.clone();
         let label = if local_slots == 1 {
             "local".to_string()
         } else {
@@ -374,6 +358,9 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
                             elapsed_secs: secs,
                             bytes,
                         });
+                        if rem.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            let _ = done_tx.send(true);
+                        }
                     }
                     Err(e) => {
                         if item.attempts + 1 < 3 {
@@ -386,6 +373,7 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
                                 attempts: item.attempts + 1,
                             });
                         } else {
+                            let _ = done_tx.send(true);
                             return Err(anyhow::anyhow!(
                                 "chunk {} failed permanently on {label}: {e}",
                                 item.spec.index + 1
@@ -398,76 +386,153 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
         }));
     }
 
-    for worker in &remote_workers {
-        if !worker.healthy.load(Ordering::SeqCst) {
-            continue;
-        }
-        let slots = worker.info.max_jobs.max(1);
-        for slot in 0..slots {
+    // Hash + upload to remote workers concurrently while local slots are already encoding.
+    // Any upload still in flight when all chunks complete is cancelled automatically.
+    if !remote_workers.is_empty() {
+        let hash_cell = Arc::new(tokio::sync::OnceCell::<String>::new());
+        for worker in &remote_workers {
             let w = worker.clone();
             let q = queue.clone();
             let comp = completions.clone();
+            let rem = remaining_chunks.clone();
+            let done_tx = done_tx.clone();
+            let mut done_rx = done_rx.clone();
             let client = client.clone();
             let token = opts.token.clone();
+            let input = opts.input.clone();
+            let source_ext = source_ext.clone();
             let paths = chunk_paths.clone();
-            let tmpl = req_template.clone();
-            let label = if slots == 1 {
-                w.info.hostname.clone()
-            } else {
-                format!("{}#{slot}", w.info.hostname)
-            };
+            let mut tmpl = base_req_template.clone();
+            let hash_cell = hash_cell.clone();
+
             join_handles.push(tokio::spawn(async move {
-                while w.healthy.load(Ordering::SeqCst) {
-                    let Some(item) = q.lock().await.pop_front() else {
-                        break;
-                    };
-                    let mut req = tmpl.clone();
-                    req.chunk = item.spec.clone();
-                    let out_path = paths[item.spec.index].clone();
-                    let t0 = Instant::now();
-                    match submit_remote_ffmpeg_chunk(
+                let hash_res = tokio::select! {
+                    biased;
+                    _ = done_rx.wait_for(|&d| d) => return Ok(()),
+                    r = hash_cell.get_or_try_init(|| async {
+                        let inp = input.clone();
+                        let h = tokio::task::spawn_blocking(move || hash_file_sha256(&inp))
+                            .await
+                            .context("hash task panicked")??;
+                        println!("Hashed source video: {}", &h[..12]);
+                        Ok::<String, anyhow::Error>(h)
+                    }) => r.cloned(),
+                };
+                let asset_hash = match hash_res {
+                    Ok(h) => h,
+                    Err(e) => {
+                        println!("  [disable] Failed hashing media for {}: {e}", w.info.hostname);
+                        w.healthy.store(false, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                };
+
+                if q.lock().await.is_empty() {
+                    return Ok(());
+                }
+
+                let upload_res = tokio::select! {
+                    biased;
+                    _ = done_rx.wait_for(|&d| d) => {
+                        println!("  [skip upload] {} — job already finished locally", w.info.hostname);
+                        return Ok(());
+                    }
+                    r = ensure_media_uploaded(
                         &client,
                         &w.base_url,
                         token.as_deref(),
-                        &req,
-                        &out_path,
-                    )
-                    .await
-                    {
-                        Ok(bytes) => {
-                            w.consecutive_failures.store(0, Ordering::SeqCst);
-                            let secs = t0.elapsed().as_secs_f64();
-                            println!(
-                                "  [{:>14}] chunk {:>2}/{} done in {:>5.2}s ({:.1} MB)",
-                                label,
-                                item.spec.index + 1,
-                                item.spec.total,
-                                secs,
-                                bytes as f64 / (1024.0 * 1024.0)
-                            );
-                            comp.lock().await.push(ChunkCompletion {
-                                node_label: label.clone(),
-                                elapsed_secs: secs,
-                                bytes,
-                            });
-                        }
-                        Err(e) => {
-                            let fails = w.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
-                            println!(
-                                "  [{label}] chunk {} failed ({fails}/2): {e} — re-queueing",
-                                item.spec.index + 1
-                            );
-                            q.lock().await.push_front(QueuedChunk {
-                                spec: item.spec,
-                                attempts: item.attempts + 1,
-                            });
-                            if fails >= 2 {
-                                println!("  [{label}] marked offline for remainder of job");
-                                w.healthy.store(false, Ordering::SeqCst);
+                        &asset_hash,
+                        &source_ext,
+                        &input,
+                        &w.info.hostname,
+                    ) => r,
+                };
+
+                if let Err(e) = upload_res {
+                    println!("  [disable] Failed syncing media to {}: {e}", w.info.hostname);
+                    w.healthy.store(false, Ordering::SeqCst);
+                    return Ok(());
+                }
+
+                tmpl.asset_hash = asset_hash;
+                let slots = w.info.max_jobs.max(1);
+                let mut slot_handles = Vec::with_capacity(slots);
+                for slot in 0..slots {
+                    let w = w.clone();
+                    let q = q.clone();
+                    let comp = comp.clone();
+                    let rem = rem.clone();
+                    let done_tx = done_tx.clone();
+                    let client = client.clone();
+                    let token = token.clone();
+                    let paths = paths.clone();
+                    let tmpl = tmpl.clone();
+                    let label = if slots == 1 {
+                        w.info.hostname.clone()
+                    } else {
+                        format!("{}#{slot}", w.info.hostname)
+                    };
+                    slot_handles.push(tokio::spawn(async move {
+                        while w.healthy.load(Ordering::SeqCst) {
+                            let Some(item) = q.lock().await.pop_front() else {
                                 break;
+                            };
+                            let mut req = tmpl.clone();
+                            req.chunk = item.spec.clone();
+                            let out_path = paths[item.spec.index].clone();
+                            let t0 = Instant::now();
+                            match submit_remote_ffmpeg_chunk(
+                                &client,
+                                &w.base_url,
+                                token.as_deref(),
+                                &req,
+                                &out_path,
+                            )
+                            .await
+                            {
+                                Ok(bytes) => {
+                                    w.consecutive_failures.store(0, Ordering::SeqCst);
+                                    let secs = t0.elapsed().as_secs_f64();
+                                    println!(
+                                        "  [{:>14}] chunk {:>2}/{} done in {:>5.2}s ({:.1} MB)",
+                                        label,
+                                        item.spec.index + 1,
+                                        item.spec.total,
+                                        secs,
+                                        bytes as f64 / (1024.0 * 1024.0)
+                                    );
+                                    comp.lock().await.push(ChunkCompletion {
+                                        node_label: label.clone(),
+                                        elapsed_secs: secs,
+                                        bytes,
+                                    });
+                                    if rem.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                        let _ = done_tx.send(true);
+                                    }
+                                }
+                                Err(e) => {
+                                    let fails =
+                                        w.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                                    println!(
+                                        "  [{label}] chunk {} failed ({fails}/2): {e} — re-queueing",
+                                        item.spec.index + 1
+                                    );
+                                    q.lock().await.push_front(QueuedChunk {
+                                        spec: item.spec,
+                                        attempts: item.attempts + 1,
+                                    });
+                                    if fails >= 2 {
+                                        println!("  [{label}] marked offline for remainder of job");
+                                        w.healthy.store(false, Ordering::SeqCst);
+                                        break;
+                                    }
+                                }
                             }
                         }
-                    }
+                    }));
+                }
+                for sh in slot_handles {
+                    let _ = sh.await;
                 }
                 Ok::<(), anyhow::Error>(())
             }));
@@ -477,6 +542,11 @@ pub async fn run_ffmpeg_distributed(opts: FfmpegRenderOptions) -> Result<()> {
     for h in join_handles {
         h.await??;
     }
+
+    let extracted_audio = match audio_task {
+        Some(t) => t.await.ok().flatten(),
+        None => None,
+    };
 
     let remaining = queue.lock().await.len();
     if remaining > 0 {
@@ -591,42 +661,6 @@ pub async fn run_hyperframes_distributed(opts: HyperframesRenderOptions) -> Resu
     let bundle_cache = default_cache_dir().join("bundles");
     fs::create_dir_all(&chunks_dir).await?;
 
-    let asset_hash = if !remote_workers.is_empty() {
-        print!("Packing project bundle (content-addressed)... ");
-        let pdir = opts.project_dir.clone();
-        let bdir = bundle_cache.clone();
-        let (hash, archive_path, file_count, archive_bytes) =
-            tokio::task::spawn_blocking(move || pack_project_dir(&pdir, &bdir)).await??;
-        println!(
-            "{} ({} files, {:.1} MB compressed)",
-            &hash[..12],
-            file_count,
-            archive_bytes as f64 / (1024.0 * 1024.0)
-        );
-
-        for w in &remote_workers {
-            if let Err(e) = ensure_project_uploaded(
-                &client,
-                &w.base_url,
-                opts.token.as_deref(),
-                &hash,
-                &archive_path,
-                &w.info.hostname,
-            )
-            .await
-            {
-                println!(
-                    "  [disable] Failed syncing project to {}: {e}",
-                    w.info.hostname
-                );
-                w.healthy.store(false, Ordering::SeqCst);
-            }
-        }
-        hash
-    } else {
-        "0".repeat(64)
-    };
-
     let queue = Arc::new(Mutex::new(
         chunks
             .iter()
@@ -635,14 +669,16 @@ pub async fn run_hyperframes_distributed(opts: HyperframesRenderOptions) -> Resu
             .collect::<VecDeque<_>>(),
     ));
     let completions = Arc::new(Mutex::new(Vec::<ChunkCompletion>::new()));
+    let remaining_chunks = Arc::new(AtomicUsize::new(chunks.len()));
+    let (done_tx, done_rx) = watch::channel(false);
     let chunk_paths: Vec<PathBuf> = chunks
         .iter()
         .map(|c| chunks_dir.join(format!("chunk_{:04}.{}", c.index, opts.format)))
         .collect();
 
-    let req_template = HyperframesJobRequest {
+    let base_req_template = HyperframesJobRequest {
         job_id: job_id.clone(),
-        asset_hash,
+        asset_hash: "0".repeat(64),
         chunk: chunks[0].clone(),
         composition: opts.composition.clone(),
         quality: opts.quality.clone(),
@@ -665,14 +701,17 @@ pub async fn run_hyperframes_distributed(opts: HyperframesRenderOptions) -> Resu
         opts.local_workers.max(1)
     };
 
+    // Start local HyperFrames slots immediately while packing & uploading in the background
     if let Some(inv) = local_hf_inv {
         for slot in 0..local_slots {
             let q = queue.clone();
             let comp = completions.clone();
+            let rem = remaining_chunks.clone();
+            let done_tx = done_tx.clone();
             let inv = inv.clone();
             let pdir = opts.project_dir.clone();
             let paths = chunk_paths.clone();
-            let tmpl = req_template.clone();
+            let tmpl = base_req_template.clone();
             let label = if local_slots == 1 {
                 "local".to_string()
             } else {
@@ -706,6 +745,9 @@ pub async fn run_hyperframes_distributed(opts: HyperframesRenderOptions) -> Resu
                                 elapsed_secs: secs,
                                 bytes,
                             });
+                            if rem.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                let _ = done_tx.send(true);
+                            }
                         }
                         Err(e) => {
                             if item.attempts + 1 < 3 {
@@ -718,6 +760,7 @@ pub async fn run_hyperframes_distributed(opts: HyperframesRenderOptions) -> Resu
                                     attempts: item.attempts + 1,
                                 });
                             } else {
+                                let _ = done_tx.send(true);
                                 return Err(anyhow::anyhow!(
                                     "chunk {} failed permanently on {label}: {e}",
                                     item.spec.index + 1
@@ -731,78 +774,165 @@ pub async fn run_hyperframes_distributed(opts: HyperframesRenderOptions) -> Resu
         }
     }
 
-    for worker in &remote_workers {
-        if !worker.healthy.load(Ordering::SeqCst) {
-            continue;
-        }
-        let slots = worker.info.max_jobs.max(1);
-        for slot in 0..slots {
+    if !remote_workers.is_empty() {
+        let bundle_cell = Arc::new(tokio::sync::OnceCell::<(String, PathBuf)>::new());
+        for worker in &remote_workers {
             let w = worker.clone();
             let q = queue.clone();
             let comp = completions.clone();
+            let rem = remaining_chunks.clone();
+            let done_tx = done_tx.clone();
+            let mut done_rx = done_rx.clone();
             let client = client.clone();
             let token = opts.token.clone();
+            let pdir = opts.project_dir.clone();
+            let bdir = bundle_cache.clone();
             let paths = chunk_paths.clone();
-            let tmpl = req_template.clone();
-            let label = if slots == 1 {
-                w.info.hostname.clone()
-            } else {
-                format!("{}#{slot}", w.info.hostname)
-            };
+            let mut tmpl = base_req_template.clone();
+            let bundle_cell = bundle_cell.clone();
+
             join_handles.push(tokio::spawn(async move {
-                while w.healthy.load(Ordering::SeqCst) {
-                    let Some(item) = q.lock().await.pop_front() else {
-                        break;
-                    };
-                    let mut req = tmpl.clone();
-                    req.chunk = item.spec.clone();
-                    let out_path = paths[item.spec.index].clone();
-                    let t0 = Instant::now();
-                    match submit_remote_hyperframes_chunk(
+                let pack_res = tokio::select! {
+                    biased;
+                    _ = done_rx.wait_for(|&d| d) => return Ok(()),
+                    r = bundle_cell.get_or_try_init(|| async {
+                        let pdir = pdir.clone();
+                        let bdir = bdir.clone();
+                        let (hash, archive_path, file_count, archive_bytes) =
+                            tokio::task::spawn_blocking(move || pack_project_dir(&pdir, &bdir))
+                                .await
+                                .context("bundle pack task panicked")??;
+                        println!(
+                            "Packed project bundle: {} ({} files, {:.1} MB compressed)",
+                            &hash[..12],
+                            file_count,
+                            archive_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                        Ok::<(String, PathBuf), anyhow::Error>((hash, archive_path))
+                    }) => r.cloned(),
+                };
+                let (asset_hash, archive_path) = match pack_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        println!(
+                            "  [disable] Failed packing project for {}: {e}",
+                            w.info.hostname
+                        );
+                        w.healthy.store(false, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                };
+
+                if q.lock().await.is_empty() {
+                    return Ok(());
+                }
+
+                let upload_res = tokio::select! {
+                    biased;
+                    _ = done_rx.wait_for(|&d| d) => {
+                        println!("  [skip upload] {} — job already finished locally", w.info.hostname);
+                        return Ok(());
+                    }
+                    r = ensure_project_uploaded(
                         &client,
                         &w.base_url,
                         token.as_deref(),
-                        &req,
-                        &out_path,
-                    )
-                    .await
-                    {
-                        Ok(bytes) => {
-                            w.consecutive_failures.store(0, Ordering::SeqCst);
-                            let secs = t0.elapsed().as_secs_f64();
-                            println!(
-                                "  [{:>14}] chunk {:>2}/{} ({:.1}s..{:.1}s) done in {:>5.2}s ({:.1} MB)",
-                                label,
-                                item.spec.index + 1,
-                                item.spec.total,
-                                item.spec.start_secs,
-                                item.spec.end_secs,
-                                secs,
-                                bytes as f64 / (1024.0 * 1024.0)
-                            );
-                            comp.lock().await.push(ChunkCompletion {
-                                node_label: label.clone(),
-                                elapsed_secs: secs,
-                                bytes,
-                            });
-                        }
-                        Err(e) => {
-                            let fails = w.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
-                            println!(
-                                "  [{label}] chunk {} failed ({fails}/2): {e} — re-queueing",
-                                item.spec.index + 1
-                            );
-                            q.lock().await.push_front(QueuedChunk {
-                                spec: item.spec,
-                                attempts: item.attempts + 1,
-                            });
-                            if fails >= 2 {
-                                println!("  [{label}] marked offline for remainder of job");
-                                w.healthy.store(false, Ordering::SeqCst);
+                        &asset_hash,
+                        &archive_path,
+                        &w.info.hostname,
+                    ) => r,
+                };
+
+                if let Err(e) = upload_res {
+                    println!(
+                        "  [disable] Failed syncing project to {}: {e}",
+                        w.info.hostname
+                    );
+                    w.healthy.store(false, Ordering::SeqCst);
+                    return Ok(());
+                }
+
+                tmpl.asset_hash = asset_hash;
+                let slots = w.info.max_jobs.max(1);
+                let mut slot_handles = Vec::with_capacity(slots);
+                for slot in 0..slots {
+                    let w = w.clone();
+                    let q = q.clone();
+                    let comp = comp.clone();
+                    let rem = rem.clone();
+                    let done_tx = done_tx.clone();
+                    let client = client.clone();
+                    let token = token.clone();
+                    let paths = paths.clone();
+                    let tmpl = tmpl.clone();
+                    let label = if slots == 1 {
+                        w.info.hostname.clone()
+                    } else {
+                        format!("{}#{slot}", w.info.hostname)
+                    };
+                    slot_handles.push(tokio::spawn(async move {
+                        while w.healthy.load(Ordering::SeqCst) {
+                            let Some(item) = q.lock().await.pop_front() else {
                                 break;
+                            };
+                            let mut req = tmpl.clone();
+                            req.chunk = item.spec.clone();
+                            let out_path = paths[item.spec.index].clone();
+                            let t0 = Instant::now();
+                            match submit_remote_hyperframes_chunk(
+                                &client,
+                                &w.base_url,
+                                token.as_deref(),
+                                &req,
+                                &out_path,
+                            )
+                            .await
+                            {
+                                Ok(bytes) => {
+                                    w.consecutive_failures.store(0, Ordering::SeqCst);
+                                    let secs = t0.elapsed().as_secs_f64();
+                                    println!(
+                                        "  [{:>14}] chunk {:>2}/{} ({:.1}s..{:.1}s) done in {:>5.2}s ({:.1} MB)",
+                                        label,
+                                        item.spec.index + 1,
+                                        item.spec.total,
+                                        item.spec.start_secs,
+                                        item.spec.end_secs,
+                                        secs,
+                                        bytes as f64 / (1024.0 * 1024.0)
+                                    );
+                                    comp.lock().await.push(ChunkCompletion {
+                                        node_label: label.clone(),
+                                        elapsed_secs: secs,
+                                        bytes,
+                                    });
+                                    if rem.fetch_sub(1, Ordering::SeqCst) == 1 {
+                                        let _ = done_tx.send(true);
+                                    }
+                                }
+                                Err(e) => {
+                                    let fails =
+                                        w.consecutive_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                                    println!(
+                                        "  [{label}] chunk {} failed ({fails}/2): {e} — re-queueing",
+                                        item.spec.index + 1
+                                    );
+                                    q.lock().await.push_front(QueuedChunk {
+                                        spec: item.spec,
+                                        attempts: item.attempts + 1,
+                                    });
+                                    if fails >= 2 {
+                                        println!("  [{label}] marked offline for remainder of job");
+                                        w.healthy.store(false, Ordering::SeqCst);
+                                        break;
+                                    }
+                                }
                             }
                         }
-                    }
+                    }));
+                }
+                for sh in slot_handles {
+                    let _ = sh.await;
                 }
                 Ok::<(), anyhow::Error>(())
             }));
